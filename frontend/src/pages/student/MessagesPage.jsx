@@ -12,6 +12,7 @@ import { Calendar, MessageSquare, Send } from 'lucide-react';
 import AppShell from '../../components/AppShell';
 import { useAuth } from '../../context/AuthContext';
 import { useSocket } from '../../context/SocketContext';
+import { supabase } from '../../lib/supabase';
 import api from '../../services/api';
 
 export default function MessagesPage() {
@@ -81,33 +82,58 @@ export default function MessagesPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  // Socket.IO room join & live message listener
+  // Socket.IO room join & live message listener (with Supabase Realtime fallback on serverless)
   useEffect(() => {
-    if (!socket || !requestId) return;
+    if (!requestId) return undefined;
 
-    socket.emit('exchange:join', requestId);
+    if (socket) {
+      socket.emit('exchange:join', requestId);
 
-    const handleNewMessage = (msg) => {
-      if (msg.exchange_request_id === requestId) {
-        setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
-      }
-      loadConversations();
-    };
+      const handleNewMessage = (msg) => {
+        if (msg.exchange_request_id === requestId) {
+          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+        }
+        loadConversations();
+      };
 
-    const handleTyping = (payload) => {
-      if (payload.exchangeRequestId === requestId && payload.userId !== user?.id) {
-        setTypingPartner(payload.isTyping ? `${payload.name} is typing...` : '');
-      }
-    };
+      const handleTyping = (payload) => {
+        if (payload.exchangeRequestId === requestId && payload.userId !== user?.id) {
+          setTypingPartner(payload.isTyping ? `${payload.name} is typing...` : '');
+        }
+      };
 
-    socket.on('message:new', handleNewMessage);
-    socket.on('typing:update', handleTyping);
+      socket.on('message:new', handleNewMessage);
+      socket.on('typing:update', handleTyping);
+
+      return () => {
+        socket.emit('exchange:leave', requestId);
+        socket.off('message:new', handleNewMessage);
+        socket.off('typing:update', handleTyping);
+        setTypingPartner('');
+      };
+    }
+
+    if (!supabase) return undefined;
+    const channel = supabase
+      .channel(`chat-${requestId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: `exchange_request_id=eq.${requestId}`,
+        },
+        (payload) => {
+          const msg = payload.new;
+          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+          loadConversations();
+        }
+      )
+      .subscribe();
 
     return () => {
-      socket.emit('exchange:leave', requestId);
-      socket.off('message:new', handleNewMessage);
-      socket.off('typing:update', handleTyping);
-      setTypingPartner('');
+      supabase.removeChannel(channel);
     };
   }, [socket, requestId, user?.id, loadConversations]);
 

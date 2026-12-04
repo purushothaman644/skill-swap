@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import { useAuth } from './AuthContext';
+import { supabase } from '../lib/supabase';
 
 const SocketContext = createContext(null);
 
@@ -23,34 +24,77 @@ export function SocketProvider({ children }) {
       return;
     }
 
-    const socketUrl = import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000';
-    const client = io(socketUrl, {
-      auth: { token },
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: 5,
-    });
+    const configuredSocketUrl = import.meta.env.VITE_SOCKET_URL?.trim();
+    const shouldConnectSocketIO = Boolean(configuredSocketUrl) || import.meta.env.DEV;
 
-    socketRef.current = client;
-    setSocket(client);
+    if (shouldConnectSocketIO) {
+      const socketUrl = configuredSocketUrl || window.location.origin;
+      const client = io(socketUrl, {
+        auth: { token },
+        transports: ['websocket', 'polling'],
+        reconnectionAttempts: 5,
+      });
 
-    client.on('connect', () => setConnected(true));
-    client.on('disconnect', () => setConnected(false));
-    client.on('presence:update', (payload) => {
-      setOnlineUserIds(payload?.onlineUserIds || []);
-    });
-    client.on('notification:new', () => {
-      setUnreadNotifications((prev) => prev + 1);
-    });
-    client.on('message:new', (msg) => {
-      if (msg?.receiver_id === user.id) {
-        setUnreadMessages((prev) => prev + 1);
-      }
-    });
+      socketRef.current = client;
+      setSocket(client);
+
+      client.on('connect', () => setConnected(true));
+      client.on('disconnect', () => setConnected(false));
+      client.on('presence:update', (payload) => {
+        setOnlineUserIds(payload?.onlineUserIds || []);
+      });
+      client.on('notification:new', () => {
+        setUnreadNotifications((prev) => prev + 1);
+      });
+      client.on('message:new', (msg) => {
+        if (msg?.receiver_id === user.id) {
+          setUnreadMessages((prev) => prev + 1);
+        }
+      });
+
+      return () => {
+        client.disconnect();
+        socketRef.current = null;
+        setSocket(null);
+        setConnected(false);
+      };
+    }
+
+    // Fallback to Supabase Realtime when deployed serverless without an external Socket.IO server
+    if (!supabase) return undefined;
+
+    const channel = supabase
+      .channel(`realtime-user-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${user.id}`,
+        },
+        () => {
+          setUnreadNotifications((prev) => prev + 1);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: `receiver_id=eq.${user.id}`,
+        },
+        () => {
+          setUnreadMessages((prev) => prev + 1);
+        }
+      )
+      .subscribe((status) => {
+        setConnected(status === 'SUBSCRIBED');
+      });
 
     return () => {
-      client.disconnect();
-      socketRef.current = null;
-      setSocket(null);
+      supabase.removeChannel(channel);
       setConnected(false);
     };
   }, [session?.access_token, user?.id, setUnreadNotifications, setUnreadMessages]);
